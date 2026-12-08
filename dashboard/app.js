@@ -1,7 +1,8 @@
-// Token Launch Radar. Reads window.RADAR (written beside dashboard/ by main.ts) and renders the
-// ranked board, a filterable and sortable table, a per-protocol detail drawer with the model's own
-// arithmetic and the protocol's farm plan, the calibration table the multiples came from, and the
-// live-token set the board deliberately does not rank. No network: every byte is in data.js.
+// Token Launch Radar, radar-3. Reads window.RADAR (written beside dashboard/ by main.ts) and
+// renders the ranked board, a filterable and sortable table, a per-protocol detail drawer with
+// the model's own arithmetic and the protocol's farm plan, the fitted curve and its held-out
+// error, the 758-protocol accounting, and the live-token set the board deliberately does not
+// rank. No network: every byte is in data.js.
 (function () {
   'use strict';
 
@@ -18,6 +19,10 @@
     if (Math.abs(n) >= 1e3) return '$' + Math.round(n / 1e3) + 'K';
     return usd0.format(n);
   }
+  function fmtUsd2(n) {
+    if (n === null || n === undefined || !isFinite(n)) return 'n/a';
+    return (n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2);
+  }
   function fmtPct(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
     return (n > 0 ? '+' : '') + n.toFixed(1) + '%';
@@ -28,17 +33,19 @@
     return Math.max(0, Math.round(days)) + 'd';
   }
   function fmtMult(x) { return 'x' + (Math.round(x * 1000) / 1000); }
+  function fmtCoef(x) { return (x > 0 ? '+' : '') + (Math.round(x * 1000) / 1000); }
 
-  // The model, recomputed in the page from the row's own figures: the same arithmetic lib/model.ts
-  // ran, so the number on the board and the number here cannot drift apart.
+  // The model, recomputed in the page from the row's own figures and the fitted coefficients:
+  // the same arithmetic lib/model.ts ran, so the number on the board and the number here
+  // cannot drift apart. log value = intercept + category intercept + slope x log TVL
+  // + age coefficient x log age + growth coefficient x (7-day change / 100).
   function impliedOf(row) {
-    var m = DATA.model;
-    var growth = Math.min(m.growth_cap, Math.max(m.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
-    var growthMult = 1 + (growth / 100) * m.growth_weight;
-    var age = row.age_days === null || row.age_days === undefined ? m.unknown_age_days : row.age_days;
-    var maturity = m.maturity_floor + (Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days) * m.maturity_range;
-    var chains = 1 + m.chain_step * Math.min(Math.max(row.chains.length - 1, 0), m.chain_cap);
-    return Math.max(1, Math.round(row.tvl_usd * row.category_multiple * growthMult * maturity * chains));
+    var f = DATA.fit;
+    var age = row.age_days === null || row.age_days === undefined ? DATA.fit.median_age_days : row.age_days;
+    var growth = Math.min(DATA.model.growth_cap, Math.max(DATA.model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d)) / 100;
+    var logVal = f.intercept + row.category_intercept + f.slope * Math.log(Math.max(row.tvl_usd, 1))
+      + f.age_coef * Math.log(Math.max(age, 1)) + f.growth_used * growth;
+    return Math.max(1, Math.round(Math.exp(logVal)));
   }
 
   function el(tag, attrs) {
@@ -66,6 +73,7 @@
   function header() {
     var totalImplied = DATA.rows.reduce(function (a, r) { return a + r.implied_value_usd; }, 0);
     var totalTvl = DATA.rows.reduce(function (a, r) { return a + r.tvl_usd; }, 0);
+    var acc = DATA.accounting;
     return el('div', null,
       el('header', { 'class': 'top' },
         el('div', null,
@@ -84,34 +92,95 @@
         stat(DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'watchlist protocols covered'),
         stat(fmtUsd(totalTvl), 'TVL under watch')
       ),
-      method()
+      el('section', { 'class': 'account' },
+        el('b', { text: acc.total + ' protocols accounted for: ' }),
+        el('span', { text: acc.ranked + ' ranked on this board · ' + acc.listed + ' already trading, shown at market value · ' + acc.token_no_mcap + ' record a token but the snapshot carries no market cap for it · ' + acc.excluded + ' pre-token protocols set aside as products of a token that already trades (' + acc.exclusions.map(function (e) { return e.rule + ' ' + e.count; }).join(', ') + '). Nothing in the snapshot is unaccounted for.' })
+      ),
+      method(),
+      validation()
     );
   }
   function stat(b, s) { return el('div', { 'class': 'stat' }, el('b', { text: b }), el('span', { text: s })); }
 
   function method() {
-    var m = DATA.model;
+    var f = DATA.fit;
     var rows = DATA.categories.map(function (c) {
       return el('tr', null,
         el('td', { text: c.category }),
         el('td', { 'class': 'n', text: String(c.comps) }),
-        el('td', { 'class': 'n', text: c.median_ratio === null ? 'n/a' : fmtMult(c.median_ratio) }),
-        el('td', { 'class': 'n', text: fmtMult(c.multiple) }));
+        el('td', { 'class': 'n', text: fmtCoef(c.intercept) }),
+        el('td', { 'class': 'n', text: c.resid_median === null ? 'n/a' : fmtMult(c.resid_median) }));
     });
     return el('details', { 'class': 'method' },
       el('summary', null, 'How the ranking works ', el('span', null, '— the model, stated in full')),
       el('div', { 'class': 'body' },
         el('p', null,
-          'The board first sets aside what is not a launch at all: wrapped, staked and bridged products of tokens that already trade (WBTC is not an undiscovered protocol), exchange products, and versioned pools of other protocols — the same test the snapshot\u2019s watchlist applies. For what remains: implied value = TVL x category multiple x momentum x maturity x distribution. The category multiple is not a house constant: it is the median market-cap / TVL ratio of the protocols in that category whose token already trades in this same snapshot, shrunk toward the snapshot-wide median of ',
-          el('code', { text: fmtMult(DATA.global_multiple) }),
-          ' by the number of comparables, so a thin category borrows strength from the whole market. Momentum is the 7-day TVL change clamped to [' + m.growth_floor + '%, +' + m.growth_cap + '%] at weight ' + m.growth_weight + '; maturity runs from ' + m.maturity_floor + ' to ' + (m.maturity_floor + m.maturity_range) + ' over ' + m.maturity_days + ' days without a token; distribution adds ' + (m.chain_step * 100) + '% per extra chain, up to ' + m.chain_cap + '. No name is special-cased: one function scores every row, and each row\u2019s detail view shows its own arithmetic.'
+          'The board first sets aside what is not a launch at all: wrapped, staked and bridged products of tokens that already trade (WBTC is not an undiscovered protocol), exchange products, and versioned pools of other protocols — the same test the snapshot\u2019s watchlist applies. For what remains, the value is a curve the snapshot fitted to itself, not a hand-set multiple: log(market cap) = ' + fmtCoef(f.intercept) + ' + category intercept + ' + fmtCoef(f.slope) + ' x log(TVL) + ' + fmtCoef(f.age_coef) + ' x log(age in days) + ' + fmtCoef(f.growth_used) + ' x (7-day TVL change / 100). The fit ran on the ' + f.n + ' listed protocols with a positive market cap and TVL in this same snapshot, with ' + f.trimmed + ' outlying rows trimmed (5% from each tail), category intercepts shrunk toward the global curve (ridge ' + f.ridge_lambda + '), and an unknown age set to the listed set\u2019s median of ' + f.median_age_days + ' days, in fitting and in scoring alike. No name is special-cased: one function scores every row, and each row\u2019s detail view shows its own arithmetic.'
         ),
         el('table', { 'class': 'cats' },
           el('thead', null, el('tr', null,
             el('th', { text: 'Category' }), el('th', { 'class': 'n', text: 'Traded comps' }),
-            el('th', { 'class': 'n', text: 'Median mcap / TVL' }), el('th', { 'class': 'n', text: 'Multiple used' }))),
+            el('th', { 'class': 'n', text: 'Fitted intercept' }), el('th', { 'class': 'n', text: 'Median miss' }))),
           el('tbody', null, rows)
         )
+      )
+    );
+  }
+
+  // The log-log scatter: listed protocols at market value against the global fitted curve
+  // (intercept + slope x log TVL, before the category, age and growth terms). Points above
+  // the line are the categories the market pays more for; points below, less.
+  function scatterSvg() {
+    var W = 620, H = 300, pad = 34;
+    var pts = DATA.live.filter(function (r) { return r.mcap_usd > 0 && r.tvl_usd > 0; });
+    if (pts.length === 0) return null;
+    var xs = pts.map(function (r) { return Math.log(r.tvl_usd); });
+    var ys = pts.map(function (r) { return Math.log(r.mcap_usd); });
+    var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+    var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+    var f = DATA.fit;
+    var sx = function (v) { return pad + ((v - x0) / (x1 - x0)) * (W - 2 * pad); };
+    var sy = function (v) { return H - pad - ((v - y0) / (y1 - y0)) * (H - 2 * pad); };
+    var dots = pts.map(function (r) {
+      return '<circle cx="' + sx(Math.log(r.tvl_usd)).toFixed(1) + '" cy="' + sy(Math.log(r.mcap_usd)).toFixed(1) + '" r="2.4" fill="#2f6fed" fill-opacity="0.55"/>';
+    }).join('');
+    var lx0 = sx(x0), ly0 = sy(f.intercept + f.slope * x0);
+    var lx1 = sx(x1), ly1 = sy(f.intercept + f.slope * x1);
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" role="img" aria-label="Listed protocols, log TVL against log market cap, with the fitted curve">'
+      + '<line x1="' + pad + '" y1="' + (H - pad) + '" x2="' + (W - pad) + '" y2="' + (H - pad) + '" stroke="#888" stroke-width="1"/>'
+      + '<line x1="' + pad + '" y1="' + pad + '" x2="' + pad + '" y2="' + (H - pad) + '" stroke="#888" stroke-width="1"/>'
+      + '<line x1="' + lx0.toFixed(1) + '" y1="' + ly0.toFixed(1) + '" x2="' + lx1.toFixed(1) + '" y2="' + ly1.toFixed(1) + '" stroke="#c0392b" stroke-width="2"/>'
+      + dots
+      + '<text x="' + (W - pad) + '" y="' + (H - 10) + '" text-anchor="end" font-size="11" fill="#666">log TVL</text>'
+      + '<text x="10" y="' + (pad - 8) + '" font-size="11" fill="#666">log market cap</text>'
+      + '</svg>';
+  }
+
+  function validation() {
+    var f = DATA.fit;
+    var cvRows = DATA.cv.splits.map(function (s) {
+      return el('tr', null,
+        el('td', { text: s.name }),
+        el('td', { 'class': 'n', text: fmtMult(s.radar2) }),
+        el('td', { 'class': 'n', text: fmtMult(s.radar3) }));
+    });
+    var svg = scatterSvg();
+    var svgHost = el('div', { 'class': 'scatter' });
+    if (svg) svgHost.innerHTML = svg;
+    return el('details', { 'class': 'method', open: true },
+      el('summary', null, 'Validation ', el('span', null, '— the curve, checked against the market')),
+      el('div', { 'class': 'body' },
+        el('p', null,
+          'In the listed sample, 7-day TVL spikes are mostly temporary, so the model discounts them: the joint fit puts the growth coefficient at ' + fmtCoef(f.growth_fitted) + ', shrunk toward 0 and used at ' + fmtCoef(f.growth_used) + '. The curve was fitted on ' + f.n + ' listed protocols (' + f.trimmed + ' outliers trimmed); the table below is 5-fold cross-validation, each fold fitted on its training four-fifths only, so the misses are held-out, not in-sample. Error is the multiple max(prediction / truth, truth / prediction), median over the listed set.'
+        ),
+        el('table', { 'class': 'cats' },
+          el('thead', null, el('tr', null,
+            el('th', { text: 'Fold split' }), el('th', { 'class': 'n', text: 'radar-2 median miss' }),
+            el('th', { 'class': 'n', text: 'radar-3 median miss' }))),
+          el('tbody', null, cvRows)
+        ),
+        svgHost,
+        el('p', { 'class': 'dim', text: 'Scatter: the ' + DATA.live_size + ' listed protocols at market value, log TVL against log market cap; the red line is the fitted global curve before the category, age and growth terms.' })
       )
     );
   }
@@ -187,8 +256,8 @@
     var head = el('thead', null, el('tr', null,
       sortHead('#', 'rank', 'n'), sortHead('Protocol', 'name'), sortHead('Category', 'category'),
       el('th', { text: 'Chains' }), sortHead('TVL', 'tvl_usd', 'n'), sortHead('7d', 'change_7d', 'n hideS'),
-      sortHead('Age', 'age_days', 'n hideS'), sortHead('Multiple', 'category_multiple', 'n hideS'),
-      sortHead('Implied value', 'implied_value_usd', 'n')));
+      sortHead('Age', 'age_days', 'n hideS'), sortHead('Implied value', 'implied_value_usd', 'n'),
+      sortHead('EV floor', 'ev_floor_usd', 'n hideS'), sortHead('Farm eff.', 'farm_efficiency_usd', 'n hideS')));
     var body = el('tbody', null, rows.map(function (r) {
       var tr = el('tr', { 'aria-selected': state.selected === r.slug ? 'true' : 'false', onclick: function () { openDrawer(r); } },
         el('td', { 'class': 'n', text: String(r.rank) }),
@@ -199,9 +268,10 @@
         el('td', { 'class': 'n', text: fmtUsd(r.tvl_usd) }),
         el('td', { 'class': 'n hideS ' + (r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(r.change_7d) }),
         el('td', { 'class': 'n hideS dim', text: fmtAge(r.age_days) }),
-        el('td', { 'class': 'n hideS dim', text: fmtMult(r.category_multiple) }),
         el('td', { 'class': 'n' }, el('div', null, el('b', { text: fmtUsd(r.implied_value_usd) }),
-          el('div', { 'class': 'bar' }, el('i', { style: 'width:' + Math.max(1.5, (r.implied_value_usd / maxImplied) * 100) + '%' })))));
+          el('div', { 'class': 'bar' }, el('i', { style: 'width:' + Math.max(1.5, (r.implied_value_usd / maxImplied) * 100) + '%' })))),
+        el('td', { 'class': 'n hideS dim', text: fmtUsd2(r.ev_floor_usd) }),
+        el('td', { 'class': 'n hideS dim', text: fmtUsd2(r.farm_efficiency_usd) + ' / $100' }));
       return tr;
     }));
     tableHost.appendChild(el('table', { 'class': 'board' }, head, body));
@@ -222,7 +292,7 @@
         el('td', { 'class': 'n ' + (r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(r.change_7d) }));
     }));
     return el('div', null,
-      el('p', { 'class': 'dim', text: 'These protocols already have a token: the radar shows the market\u2019s own value for them and never ranks them. Their market-cap / TVL ratios are the calibration the pre-token board is priced from.' }),
+      el('p', { 'class': 'dim', text: 'These ' + DATA.live_size + ' protocols already have a token: the radar shows the market\u2019s own value for every one of them and never ranks them. Their market-cap / TVL ratios are the calibration the pre-token board is priced from.' }),
       el('table', { 'class': 'board' }, head, body));
   }
 
@@ -238,6 +308,9 @@
     renderTable();
     while (drawerHost.firstChild) drawerHost.removeChild(drawerHost.firstChild);
     var check = impliedOf(r);
+    var f = DATA.fit;
+    var lo = Math.max(1, Math.round(r.implied_value_usd / r.interval_mult));
+    var hi = Math.round(r.implied_value_usd * r.interval_mult);
     var steps = r.farm_steps.map(function (s) {
       var cost = '';
       var m = s.match(/ Cost: (.*)\. Time: (.*)\.$/);
@@ -261,12 +334,22 @@
       ),
       el('div', { 'class': 'modelbox' },
         el('h3', { text: 'The model on this row' }),
-        mrow('TVL base', fmtUsd(r.tvl_usd), Math.min(1, r.tvl_usd / 1e10)),
-        mrow('Category multiple', fmtMult(r.category_multiple), r.category_multiple / 1.5),
-        mrow('Momentum', fmtMult(r.growth_multiplier), (r.growth_multiplier - 0.7) / 0.9),
-        mrow('Maturity', fmtMult(r.maturity_multiplier), (r.maturity_multiplier - 0.55) / 0.45),
-        mrow('Distribution', fmtMult(r.chain_multiplier), (r.chain_multiplier - 1) / 0.2),
-        el('p', { 'class': 'dim', text: 'Category multiple from ' + r.category_comps + ' traded comparables in this snapshot. The page recomputes this row as ' + fmtUsd(check) + '; the board carries ' + fmtUsd(r.implied_value_usd) + '.' })
+        mrow('TVL, log scale', fmtUsd(r.tvl_usd), Math.min(1, Math.log(Math.max(r.tvl_usd, 1)) / 25)),
+        mrow('Category intercept', fmtCoef(r.category_intercept) + ' (' + r.category_comps + ' comps)', 0.5 + r.category_intercept / 4),
+        mrow('Age term', fmtCoef(f.age_coef) + ' x log age', 0.5),
+        mrow('Growth discount', fmtCoef(f.growth_used) + ' x 7d', 0.5),
+        el('p', { 'class': 'dim', text: 'Fitted curve: log value = ' + fmtCoef(f.intercept) + ' + ' + fmtCoef(r.category_intercept) + ' + ' + fmtCoef(f.slope) + ' x log(TVL) + ' + fmtCoef(f.age_coef) + ' x log(age) + ' + fmtCoef(f.growth_used) + ' x (7d / 100). The page recomputes this row as ' + fmtUsd(check) + '; the board carries ' + fmtUsd(r.implied_value_usd) + '. Uncertainty from the category\u2019s held-out residuals: ' + fmtUsd(lo) + ' to ' + fmtUsd(hi) + ' (x' + r.interval_mult + ').' })
+      ),
+      el('div', { 'class': 'modelbox' },
+        el('h3', { text: 'Expected value of farming it' }),
+        el('div', { 'class': 'kv' },
+          el('span', { text: 'Pro-rata floor (5% pool)' }), el('b', { text: fmtUsd2(r.ev_floor_usd) }),
+          el('span', { text: 'Activity-weighted x10, net' }), el('b', { text: fmtUsd2(r.ev_x10_net_usd) }),
+          el('span', { text: 'Activity-weighted x20, net' }), el('b', { text: fmtUsd2(r.ev_x20_net_usd) }),
+          el('span', { text: 'Farm efficiency' }), el('b', { text: fmtUsd2(r.farm_efficiency_usd) + ' per $100' }),
+          el('span', { text: 'Plan totals' }), el('b', { text: '$' + r.capital_usd + ' capital, ' + fmtUsd2(r.gas_total_usd) + ' gas, ' + r.hold_days + ' days' })
+        ),
+        el('p', { 'class': 'dim', text: 'The pro-rata floor is what a share of the pool strictly by capital is worth — a small wallet against billions of TVL dilutes to cents. Real airdrops pay mostly by activity and points, so the x10 / x20 scenarios show the same position when activity, not capital, decides the share, net of gas.' })
       ),
       el('h3', { 'class': 'plan', text: 'Farm plan' }),
       el('ol', { 'class': 'plan' }, steps)

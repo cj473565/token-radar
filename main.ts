@@ -1,4 +1,4 @@
-// token-radar-01 entrypoint, rewritten for the radar-2 entry (Node 22, standard library only).
+// token-radar-01 entrypoint, radar-3 (Node 22, standard library only).
 //
 // What it does, in order:
 //   1. finds the sealed snapshot (a file path, or a directory holding snapshot.json),
@@ -92,6 +92,29 @@ process.stdout.write(
   'token radar: ' + snapshot.protocols.length + ' protocols, ' + snapshot.watchlist.length +
     ' on the watchlist, ' + board.length + ' rows scored (' + radar.early_size + ' early, ' +
     radar.live_size + ' live set aside)\n',
+);
+process.stdout.write(
+  'token radar: fit on ' + radar.fit.n + ' listed protocols, ' + radar.fit.trimmed + ' trimmed' +
+    ' (slugs ' + radar.fit.trimmed_slugs.join(', ') + '); intercept ' + radar.fit.intercept +
+    ', slope ' + radar.fit.slope + ', age coef ' + radar.fit.age_coef + ', growth fitted ' +
+    radar.fit.growth_fitted + ' used ' + radar.fit.growth_used +
+    (radar.fit.growth_shrunk ? ' (shrunk toward 0)' : '') + ', median age ' + radar.fit.median_age_days + 'd, ' +
+    radar.fit.categories.length + ' categories\n',
+);
+for (const s of radar.cv.splits) {
+  process.stdout.write(
+    'token radar: CV ' + s.name + ': radar-2 median miss ' + s.radar2 + 'x, radar-3 ' + s.radar3 + 'x\n',
+  );
+}
+process.stdout.write(
+  'token radar: accounting ' + radar.accounting.total + ' = ' + radar.accounting.ranked + ' ranked + ' +
+    radar.accounting.listed + ' listed + ' + radar.accounting.token_no_mcap + ' token, no mcap + ' +
+    radar.accounting.excluded + ' excluded (' +
+    radar.accounting.exclusions.map((e) => e.rule + ' ' + e.count).join(', ') + ')\n',
+);
+process.stdout.write(
+  'token radar: top value $' + board[0]!.implied_value_usd + ' (' + board[0]!.slug + '), top 3: ' +
+    board.slice(0, 3).map((r) => r.slug).join(', ') + '\n',
 );
 process.stdout.write(
   'token radar: wrote board.json, data.js, dashboard/ (3 files), screenshots/ (' + shotNames.length +
